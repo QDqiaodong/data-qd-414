@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 from store import Conflict, NotFound, Store, reduce_values
 
-
 def request(address, route, body=None):
     payload = None if body is None else json.dumps(body).encode()
     with urlopen(Request('http://' + address + route, data=payload), timeout=4) as reply:
@@ -137,6 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             page = role.audit_page(audit_id, after, limit)
             headers = {'X-Next-After': page.next_after} if page.next_after is not None else {}
             return RawResponse(200, page.body, 'application/x-ndjson', headers)
+        if path.startswith('/move/'):
+            return self.move_route(role, path, parse_qs(parsed.query))
         _, _, route = path.partition('/')
         action, _, name = route.partition('/')
         if action == 'block':
@@ -148,6 +149,42 @@ class Handler(BaseHTTPRequestHandler):
             return role.finish(name, body.get('version'), body.get('result'))
         raise KeyError(path)
 
+    @staticmethod
+    def param(query, key):
+        value = query.get(key, [None])[0]
+        if value is None:
+            raise ValueError('missing parameter ' + key)
+        return value
+
+    def move_route(self, role, path, query):
+        # Only stores participate in migrations; workers never expose these.
+        if not isinstance(role, Store):
+            raise KeyError(path)
+        migration = role.migration
+        if self.command == 'POST' and path == '/move/prepare':
+            body = self.body()
+            return migration.prepare(body.get('id'), body.get('source'))
+        if self.command == 'POST' and path == '/move/seal':
+            return migration.seal(self.body().get('id'))
+        if self.command == 'POST' and path == '/move/activate':
+            return migration.activate(self.body().get('id'))
+        if self.command == 'GET' and path == '/move/probe':
+            return migration.probe(self.param(query, 'id'), query.get('token', [None])[0])
+        if self.command == 'GET' and path == '/move/snapshot':
+            return migration.snapshot(self.param(query, 'id'))
+        if self.command == 'GET' and path == '/move/seal_status':
+            return migration.seal_status(self.param(query, 'id'),
+                                         query.get('token', [None])[0])
+        if self.command == 'GET' and path == '/move/catchup/blocks':
+            return migration.catchup_blocks(
+                self.param(query, 'id'), query.get('token', [None])[0],
+                int(self.param(query, 'cursor')))
+        if self.command == 'GET' and path == '/move/catchup/audit':
+            return migration.catchup_audit(
+                self.param(query, 'id'), query.get('token', [None])[0],
+                int(self.param(query, 'cursor')))
+        raise KeyError(path)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -155,8 +192,11 @@ def main():
     parser.add_argument('target')
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
+    parser.add_argument('--standby', action='store_true',
+                        help='initialize an empty data directory as a standby station')
     args = parser.parse_args()
-    backend = Store(args.target) if args.role == 'store' else Worker(args.target, int(args.role == 'squares'))
+    backend = (Store(args.target, standby=args.standby) if args.role == 'store'
+               else Worker(args.target, int(args.role == 'squares')))
     with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()
