@@ -4,8 +4,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
-from store import Conflict, Store, reduce_values
+from store import Conflict, NotFound, Store, reduce_values
 
 
 def request(address, route, body=None):
@@ -26,6 +27,16 @@ class Worker:
         return request(self.address, '/finish/' + name, {'version': self.version, 'result': result})
 
 
+class RawResponse:
+    """A pre-rendered HTTP entity (used for NDJSON audit pages)."""
+
+    def __init__(self, code, body, content_type='application/x-ndjson', headers=None):
+        self.code = code
+        self.body = body
+        self.content_type = content_type
+        self.headers = headers or {}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -36,26 +47,54 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.respond()
 
-    def respond(self):
-        try:
-            data, code = self.route(), 200
-        except KeyError:
-            data, code = {'error': 'block or endpoint not found'}, 404
-        except Conflict as error:
-            data, code = {'error': str(error)}, 409
-        except (ValueError, RecursionError) as error:
-            data, code = {'error': str(error)}, 400
-        except HTTPError as error:
-            with error:
-                data, code = json.load(error), error.code
-        except (URLError, TimeoutError):
-            data, code = {'error': 'upstream unavailable'}, 503
+    def send_json(self, code, data):
         raw = json.dumps(data).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def send_raw(self, response):
+        raw = response.body if isinstance(response.body, bytes) else response.body.encode()
+        self.send_response(response.code)
+        self.send_header('Content-Type', response.content_type)
+        self.send_header('Content-Length', str(len(raw)))
+        for key, value in response.headers.items():
+            self.send_header(key, str(value))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def respond(self):
+        try:
+            result = self.route()
+        except NotFound as error:
+            self.send_json(404, {'error': str(error)})
+            return
+        except KeyError:
+            self.send_json(404, {'error': 'block or endpoint not found'})
+            return
+        except Conflict as error:
+            self.send_json(409, {'error': str(error)})
+            return
+        except (ValueError, RecursionError) as error:
+            self.send_json(400, {'error': str(error)})
+            return
+        except HTTPError as error:
+            with error:
+                self.send_json(error.code, json.load(error))
+            return
+        except (URLError, TimeoutError):
+            self.send_json(503, {'error': 'upstream unavailable'})
+            return
+        except Exception:
+            # Never drop the connection without a JSON error body.
+            self.send_json(500, {'error': 'internal storage error'})
+            return
+        if isinstance(result, RawResponse):
+            self.send_raw(result)
+        else:
+            self.send_json(200, result)
 
     def body(self):
         length = int(self.headers.get('Content-Length', '0'))
@@ -68,26 +107,46 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self):
         role = self.server.backend
-        if self.command == 'GET' and self.path == '/health':
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if self.command == 'GET' and path == '/health':
             return {'ready': True}
-        _, _, route = self.path.partition('/')
-        action, _, name = route.partition('/')
         if isinstance(role, Worker):
+            _, _, route = self.path.partition('/')
+            action, _, name = route.partition('/')
             if self.command == 'POST' and action == 'calculate' and re.fullmatch('[A-Za-z0-9_-]{1,40}', name):
                 return role.calculate(name)
-        else:
-            if self.command == 'GET' and self.path == '/summary':
-                return role.summary()
-            if self.command == 'POST' and action == 'switch':
-                return role.switch(self.body().get('expected'))
-            if action == 'block':
-                if self.command == 'GET':
-                    return role.get(name)
-                return role.admit(name, self.body().get('samples'))
-            if action == 'finish' and self.command == 'POST':
-                body = self.body()
-                return role.finish(name, body.get('version'), body.get('result'))
-        raise KeyError(route)
+            raise KeyError(route)
+        if self.command == 'GET' and path == '/summary':
+            return role.summary()
+        if self.command == 'POST' and path == '/switch':
+            return role.switch(self.body().get('expected'))
+        if self.command == 'POST' and path == '/audit':
+            self.body()
+            return role.audit_create()
+        if self.command == 'POST' and path == '/retire':
+            body = self.body()
+            return role.retire(body.get('id'), body.get('sha256'))
+        if self.command == 'GET' and path.startswith('/audit/'):
+            audit_id = unquote(path[len('/audit/'):])
+            if not audit_id or '/' in audit_id:
+                raise NotFound('audit credential not found')
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            after = query.get('after', [None])[0]
+            limit = query.get('limit', [None])[0]
+            page = role.audit_page(audit_id, after, limit)
+            headers = {'X-Next-After': page.next_after} if page.next_after is not None else {}
+            return RawResponse(200, page.body, 'application/x-ndjson', headers)
+        _, _, route = path.partition('/')
+        action, _, name = route.partition('/')
+        if action == 'block':
+            if self.command == 'GET':
+                return role.get(name)
+            return role.admit(name, self.body().get('samples'))
+        if action == 'finish' and self.command == 'POST':
+            body = self.body()
+            return role.finish(name, body.get('version'), body.get('result'))
+        raise KeyError(path)
 
 
 def main():
@@ -95,9 +154,10 @@ def main():
     parser.add_argument('role', choices=('store', 'sum', 'squares'))
     parser.add_argument('target')
     parser.add_argument('--bind', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     backend = Store(args.target) if args.role == 'store' else Worker(args.target, int(args.role == 'squares'))
-    with ThreadingHTTPServer((args.bind, 8080), Handler) as server:
+    with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
         server.backend = backend
         server.serve_forever()
 
